@@ -9,8 +9,8 @@ A clean, lightweight, and custom inventory management and digital billing web ap
 
 - **Pure Simplicity**: Built with **FastAPI** and direct **JSON file storage** (`data/products.json` and `data/orders.json`). No SQLite, no database servers, and no unnecessary multi-threading.
 - **Cross-Platform**: Runs seamlessly on **Windows, macOS, and Linux**.
-  - Windows: Double-click [`run.bat`](file:///Users/rahuldevbanjara/Documents/Personal%20Projects/Tezal's%20Inventory%20Management/run.bat) or run `python run.py`.
-  - Mac / Linux: Run [`./run.sh`](file:///Users/rahuldevbanjara/Documents/Personal%20Projects/Tezal's%20Inventory%20Management/run.sh) or `python3 run.py`.
+  - Windows: Double-click [`run.bat`](run.bat) or run `python run.py`.
+  - Mac / Linux: Run [`./run.sh`](run.sh) or `python3 run.py`.
 - **Inline Field Validation**:
   - Errors appear directly under the field as Tezal fills the form — before anything is saved.
   - Checks required fields, valid prices, whole-number stock, duplicate product codes, valid phone/handle, and stock limits while adding order items.
@@ -78,6 +78,15 @@ python main.py
 
 Then open your web browser at:
 👉 **`http://127.0.0.1:8000`**
+
+---
+
+## 🔒 Your data stays on this computer
+
+`data/` (products and orders, including customer names, addresses and phone numbers) and `bill/` (bill images) are **not tracked by git** (see `.gitignore`). The app creates `data/products.json` and `data/orders.json` on first run.
+
+- Never commit these folders: this repository is public.
+- Back them up yourself, for example by copying `data/` and `bill/` to an external drive or a private cloud folder.
 
 ---
 
