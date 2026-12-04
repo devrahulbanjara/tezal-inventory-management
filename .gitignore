@@ -2,3 +2,11 @@ venv/
 __pycache__/
 *.py[cod]
 .DS_Store
+
+# Live business data: customer names, addresses, phone numbers and invoices.
+# Never commit these to a public repository. They are created automatically
+# on first run (see storage.py) and should be backed up, not versioned.
+data/
+bill/
+.pytest_cache/
+.ruff_cache/
