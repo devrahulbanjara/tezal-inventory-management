@@ -1,6 +1,6 @@
 # Compatibility wrapper to run the FastAPI app
 import uvicorn
-from main import app
+from main import app  # noqa: F401  (fail fast if the app cannot import)
 
 if __name__ == "__main__":
     print("=" * 65)
