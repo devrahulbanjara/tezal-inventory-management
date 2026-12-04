@@ -1,0 +1,4 @@
+[lint]
+# Keep to the core correctness rules (pyflakes + syntax/statement errors);
+# no style or import-order churn.
+select = ["E4", "E7", "E9", "F"]

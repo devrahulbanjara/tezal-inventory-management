@@ -138,3 +138,17 @@ Tezal's Inventory Management/
 3. **Send to Customer**:
    - The digital invoice image appears immediately.
    - Click **⬇️ Download Bill Image (PNG)** and send it directly in the Instagram DM chat!
+
+---
+
+## 🧪 Development
+
+Run the tests and the linter from the project folder (with the venv active):
+
+```bash
+pip install -r requirements.txt pytest ruff
+pytest -q
+ruff check .
+```
+
+GitHub Actions runs the same two commands on every push to `main` and every pull request (`.github/workflows/ci.yml`).

@@ -18,10 +18,10 @@ def main():
 
     # Check if packages are installed in current environment
     try:
-        import fastapi
+        import fastapi  # noqa: F401
         import uvicorn
-        import PIL
-        import jinja2
+        import PIL  # noqa: F401
+        import jinja2  # noqa: F401
     except ImportError:
         print("📦 Installing required dependencies from requirements.txt...")
         subprocess.check_call([sys.executable, "-m", "pip", "install", "-r", "requirements.txt"])
