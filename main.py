@@ -4,7 +4,7 @@ import re
 import urllib.parse
 from datetime import datetime
 from fastapi import FastAPI, Request, Form, HTTPException, status
-from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -16,6 +16,21 @@ BILL_DIR = os.path.join(BASE_DIR, "bill")
 os.makedirs(BILL_DIR, exist_ok=True)
 
 app = FastAPI(title="Tezal's Inventory & Billing System")
+
+STORES = ("Mero Choice Nepal", "Mero Wardrobe Nepal")
+PAYMENT_METHODS = (
+    "Cash on Delivery (COD)",
+    "eSewa (Paid)",
+    "Khalti (Paid)",
+    "Bank Transfer (Paid)",
+    "Paid Online",
+)
+
+@app.exception_handler(storage.StorageError)
+async def storage_error_handler(request: Request, exc: storage.StorageError):
+    return PlainTextResponse(
+        f"Data file problem - nothing was changed.\n\n{exc}", status_code=500
+    )
 
 # Mount static folder
 app.mount("/static", StaticFiles(directory=os.path.join(BASE_DIR, "static")), name="static")
@@ -137,12 +152,14 @@ async def edit_product_action(
     name: str = Form(...),
     cost_price: str = Form(...),
     selling_price: str = Form(...),
-    stock: str = Form(...)
+    stock: str = Form(...),
+    original_stock: str = Form("")
 ):
     try:
         cp = float(cost_price)
         sp = float(selling_price)
         st = int(stock)
+        expected_stock = int(original_stock) if original_stock.strip() else None
     except ValueError:
         return redirect_with_flash(f"/inventory/edit/{product_id}", "Invalid numeric values entered.", "danger")
 
@@ -150,7 +167,7 @@ async def edit_product_action(
     if validation_error:
         return redirect_with_flash(f"/inventory/edit/{product_id}", validation_error, "danger")
 
-    success, msg = storage.update_product(product_id, code, name, cp, sp, st)
+    success, msg = storage.update_product(product_id, code, name, cp, sp, st, expected_stock=expected_stock)
     if success:
         return redirect_with_flash("/inventory", msg, "success")
     return redirect_with_flash(f"/inventory/edit/{product_id}", msg, "danger")
@@ -192,6 +209,17 @@ async def create_order_action(
 ):
     c_name = customer_name.strip()
     c_address = customer_address.strip()
+    store_name = store_name.strip()
+    payment_method = payment_method.strip()
+    channel = channel.strip()
+    if store_name not in STORES:
+        return redirect_with_flash("/orders/new", "Please choose a valid store.", "danger")
+    if payment_method not in PAYMENT_METHODS:
+        return redirect_with_flash("/orders/new", "Please choose a valid payment method.", "danger")
+    if channel not in storage.VALID_CHANNELS:
+        return redirect_with_flash("/orders/new", "Please choose a valid sales channel.", "danger")
+    if not (len(product_codes) == len(quantities) == len(cost_prices) == len(selling_prices)):
+        return redirect_with_flash("/orders/new", "Order items were incomplete. Please check each row and try again.", "danger")
     if len(c_name) < 2:
         return redirect_with_flash("/orders/new", "Customer name must be at least 2 characters.", "danger")
     if len(c_name) > 100:
@@ -219,12 +247,9 @@ async def create_order_action(
         code = str(product_codes[i]).strip().upper()
         if not code:
             continue
-        try:
-            qty = int(quantities[i])
-            cp = float(cost_prices[i])
-            sp = float(selling_prices[i])
-        except (ValueError, IndexError):
-            continue
+        qty = int(quantities[i])
+        cp = float(cost_prices[i])
+        sp = float(selling_prices[i])
 
         if qty < 1:
             return redirect_with_flash("/orders/new", "Every item quantity must be at least 1.", "danger")
@@ -248,18 +273,33 @@ async def create_order_action(
     if not items:
         return redirect_with_flash("/orders/new", "Please add at least one product to the order.", "danger")
 
-    # Generate sequential invoice number
-    invoice_no = storage.generate_invoice_no()
+    # Hold the storage lock from the stock check until the order is saved so
+    # two simultaneous orders cannot both take the last unit or share an
+    # invoice number.
+    with storage.LOCK:
+        stock_error = storage.check_order_items(items)
+        if stock_error:
+            return redirect_with_flash("/orders/new", stock_error, "danger")
+        invoice_no = storage.generate_invoice_no()
+        order_id = _save_order_with_bill(
+            invoice_no, store_name, c_name, c_address, customer_phone, payment_method,
+            notes, items, total_selling, delivery_fee, channel,
+        )
 
+    return redirect_with_flash(f"/orders/{order_id}", f"Order {invoice_no} created and digital bill generated!", "success")
+
+def _save_order_with_bill(invoice_no, store_name, c_name, c_address, customer_phone, payment_method,
+                          notes, items, total_selling, delivery_fee, channel):
+    """Render the bill image and persist the order. Caller holds storage.LOCK."""
     # Generate Image Bill partitioned by date in folder named 'bill': bill/YYYY/MM/DD/{invoice_no}.png
     now = datetime.now()
     bill_data = {
         "invoice_no": invoice_no,
-        "store_name": store_name.strip(),
+        "store_name": store_name,
         "customer_name": c_name,
         "customer_address": c_address,
         "customer_phone": customer_phone.strip(),
-        "payment_method": payment_method.strip(),
+        "payment_method": payment_method,
         "items": items,
         "total_selling": total_selling,
         "delivery_charge": delivery_fee,
@@ -271,19 +311,19 @@ async def create_order_action(
 
     # Save to JSON storage and decrement stock
     order_id, _ = storage.create_order(
-        store_name=store_name.strip(),
+        store_name=store_name,
         customer_name=c_name,
         customer_address=c_address,
         customer_phone=customer_phone.strip(),
-        payment_method=payment_method.strip(),
+        payment_method=payment_method,
         notes=notes.strip(),
         items=items,
         bill_image_path=rel_image_path,
-        channel=channel.strip(),
-        delivery_charge=delivery_fee
+        channel=channel,
+        delivery_charge=delivery_fee,
+        invoice_no=invoice_no
     )
-
-    return redirect_with_flash(f"/orders/{order_id}", f"Order {invoice_no} created and digital bill generated!", "success")
+    return order_id
 
 @app.get("/orders/{order_id}", response_class=HTMLResponse)
 async def view_order_page(request: Request, order_id: int):

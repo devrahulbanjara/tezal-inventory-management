@@ -1,11 +1,37 @@
 import json
 import os
+import shutil
+import tempfile
+import threading
 from datetime import datetime
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 PRODUCTS_FILE = os.path.join(DATA_DIR, "products.json")
 ORDERS_FILE = os.path.join(DATA_DIR, "orders.json")
+BACKUP_DIR = os.path.join(DATA_DIR, "backups")
+BACKUP_KEEP_DAYS = 30
+
+VALID_CHANNELS = {"Instagram", "WhatsApp", "Other"}
+
+# Every read-modify-write of the JSON files happens while holding this lock so
+# two requests can never interleave and lose each other's stock/order updates.
+# Re-entrant so callers (e.g. main.create_order_action) can hold it across
+# several storage calls.
+LOCK = threading.RLock()
+
+
+class StorageError(Exception):
+    """Raised when a data file exists but cannot be parsed."""
+
+
+def configure(data_dir):
+    """Point storage at another data folder (used by tests)."""
+    global DATA_DIR, PRODUCTS_FILE, ORDERS_FILE, BACKUP_DIR
+    DATA_DIR = data_dir
+    PRODUCTS_FILE = os.path.join(DATA_DIR, "products.json")
+    ORDERS_FILE = os.path.join(DATA_DIR, "orders.json")
+    BACKUP_DIR = os.path.join(DATA_DIR, "backups")
 
 def _ensure_data_files():
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -49,25 +75,68 @@ def _ensure_data_files():
                 "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             }
         ]
-        with open(PRODUCTS_FILE, "w", encoding="utf-8") as f:
-            json.dump(default_products, f, indent=2, ensure_ascii=False)
+        _atomic_write(PRODUCTS_FILE, default_products)
 
     if not os.path.exists(ORDERS_FILE):
-        with open(ORDERS_FILE, "w", encoding="utf-8") as f:
-            json.dump([], f, indent=2, ensure_ascii=False)
+        _atomic_write(ORDERS_FILE, [])
 
 def _read_json(filepath):
     _ensure_data_files()
     try:
         with open(filepath, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return []
+            data = json.load(f)
+    except (OSError, ValueError) as exc:
+        # Never fall back to an empty list here: the next save would then
+        # overwrite the whole file and silently wipe every product/order.
+        raise StorageError(
+            f"Could not read {filepath}: {exc}. Restore it from "
+            f"{BACKUP_DIR} before using the app again."
+        ) from exc
+    if not isinstance(data, list):
+        raise StorageError(f"{filepath} does not contain a JSON list.")
+    return data
+
+def _atomic_write(filepath, data):
+    """Write to a temp file, fsync, then rename over the target.
+
+    A crash or power cut mid-save leaves either the old file or the new one,
+    never a half-written (corrupt) file.
+    """
+    directory = os.path.dirname(filepath)
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, filepath)
+    except BaseException:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+        raise
+
+def _daily_backup(filepath):
+    """Keep one snapshot per file per day in data/backups/ (last 30 days)."""
+    if not os.path.exists(filepath):
+        return
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(filepath))[0]
+    today = datetime.now().strftime("%Y-%m-%d")
+    target = os.path.join(BACKUP_DIR, f"{stem}-{today}.json")
+    if not os.path.exists(target):
+        shutil.copy2(filepath, target)
+        snapshots = sorted(
+            f for f in os.listdir(BACKUP_DIR)
+            if f.startswith(f"{stem}-") and f.endswith(".json")
+        )
+        for old in snapshots[:-BACKUP_KEEP_DAYS]:
+            os.remove(os.path.join(BACKUP_DIR, old))
 
 def _write_json(filepath, data):
     _ensure_data_files()
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2, ensure_ascii=False)
+    _daily_backup(filepath)
+    _atomic_write(filepath, data)
 
 # ----------------- Products Management -----------------
 
@@ -95,6 +164,10 @@ def get_product_by_code(code):
     return None
 
 def add_product(code, name, cost_price, selling_price, stock):
+    with LOCK:
+        return _add_product(code, name, cost_price, selling_price, stock)
+
+def _add_product(code, name, cost_price, selling_price, stock):
     clean_code = code.strip().upper()
     products = _read_json(PRODUCTS_FILE)
     if any(p.get("code", "").upper() == clean_code for p in products):
@@ -114,7 +187,17 @@ def add_product(code, name, cost_price, selling_price, stock):
     _write_json(PRODUCTS_FILE, products)
     return True, f"Product {clean_code} added successfully."
 
-def update_product(product_id, code, name, cost_price, selling_price, stock):
+def update_product(product_id, code, name, cost_price, selling_price, stock, expected_stock=None):
+    """Update a product.
+
+    ``expected_stock`` is the stock value the edit form was loaded with. If an
+    order (or another tab) changed the stock since then, the save is rejected
+    instead of silently overwriting that change.
+    """
+    with LOCK:
+        return _update_product(product_id, code, name, cost_price, selling_price, stock, expected_stock)
+
+def _update_product(product_id, code, name, cost_price, selling_price, stock, expected_stock):
     clean_code = code.strip().upper()
     pid = int(product_id)
     products = _read_json(PRODUCTS_FILE)
@@ -125,6 +208,11 @@ def update_product(product_id, code, name, cost_price, selling_price, stock):
 
     for p in products:
         if p.get("id") == pid:
+            if expected_stock is not None and int(p.get("stock", 0)) != int(expected_stock):
+                return False, (
+                    f"Stock for {p.get('code')} changed to {p.get('stock')} while you were "
+                    "editing (probably a new order or another tab). Review and save again."
+                )
             p["code"] = clean_code
             p["name"] = name.strip()
             p["cost_price"] = float(cost_price)
@@ -137,6 +225,10 @@ def update_product(product_id, code, name, cost_price, selling_price, stock):
     return False, "Product not found."
 
 def delete_product(product_id):
+    with LOCK:
+        return _delete_product(product_id)
+
+def _delete_product(product_id):
     pid = int(product_id)
     products = _read_json(PRODUCTS_FILE)
     initial_len = len(products)
@@ -153,15 +245,56 @@ def generate_invoice_no():
     today_str = datetime.now().strftime("%Y%m%d")
     orders = _read_json(ORDERS_FILE)
     prefix = f"INV-{today_str}-"
-    todays_orders = [o for o in orders if o.get("invoice_no", "").startswith(prefix)]
-    seq = len(todays_orders) + 1
-    return f"{prefix}{seq:03d}"
+    # Use the highest number issued today, not the count: after an order is
+    # deleted, counting would re-issue an existing invoice number and
+    # overwrite that order's bill image.
+    seq = 0
+    for o in orders:
+        inv = o.get("invoice_no", "")
+        if inv.startswith(prefix) and inv[len(prefix):].isdigit():
+            seq = max(seq, int(inv[len(prefix):]))
+    return f"{prefix}{seq + 1:03d}"
 
-def create_order(store_name, customer_name, customer_address, customer_phone, payment_method, notes, items, bill_image_path, channel="Other", delivery_charge=0.0):
+def check_order_items(items):
+    """Return an error message if the items cannot be fulfilled, else None.
+
+    Every item must be an existing product and the total quantity per product
+    (the same product may appear on several rows) must not exceed stock.
+    """
+    products = _read_json(PRODUCTS_FILE)
+    prod_map = {p.get("code", "").upper(): p for p in products}
+    wanted = {}
+    for itm in items:
+        code = itm["product_code"].strip().upper()
+        qty = int(itm["quantity"])
+        if qty < 1:
+            return "Every item quantity must be at least 1."
+        if code not in prod_map:
+            return f"Product {code} is not in inventory."
+        wanted[code] = wanted.get(code, 0) + qty
+    for code, qty in wanted.items():
+        available = int(prod_map[code].get("stock", 0))
+        if qty > available:
+            return f"Only {available} of {code} left in stock (order asks for {qty})."
+    return None
+
+def create_order(store_name, customer_name, customer_address, customer_phone, payment_method, notes, items, bill_image_path, channel="Other", delivery_charge=0.0, invoice_no=None):
+    """Save an order and deduct stock.
+
+    Raises ValueError if an item is unknown or stock is insufficient; nothing
+    is written in that case.
+    """
+    with LOCK:
+        error = check_order_items(items)
+        if error:
+            raise ValueError(error)
+        return _create_order(store_name, customer_name, customer_address, customer_phone, payment_method, notes, items, bill_image_path, channel, delivery_charge, invoice_no)
+
+def _create_order(store_name, customer_name, customer_address, customer_phone, payment_method, notes, items, bill_image_path, channel, delivery_charge, invoice_no):
     orders = _read_json(ORDERS_FILE)
     products = _read_json(PRODUCTS_FILE)
 
-    invoice_no = generate_invoice_no()
+    invoice_no = invoice_no or generate_invoice_no()
 
     total_cost = 0.0
     total_selling = 0.0
@@ -189,7 +322,7 @@ def create_order(store_name, customer_name, customer_address, customer_phone, pa
         })
 
         if code in prod_map:
-            prod_map[code]["stock"] = max(0, prod_map[code]["stock"] - qty)
+            prod_map[code]["stock"] = prod_map[code]["stock"] - qty
 
     total_profit = round(total_selling - total_cost, 2)
     delivery_charge = round(max(0.0, float(delivery_charge or 0)), 2)
@@ -199,7 +332,7 @@ def create_order(store_name, customer_name, customer_address, customer_phone, pa
         "id": new_order_id,
         "invoice_no": invoice_no,
         "store_name": store_name,
-        "channel": channel if channel in {"Instagram", "WhatsApp", "Other"} else "Other",
+        "channel": channel if channel in VALID_CHANNELS else "Other",
         "customer_name": customer_name.strip(),
         "customer_address": customer_address.strip(),
         "customer_phone": customer_phone.strip() if customer_phone else "",
@@ -245,6 +378,10 @@ def get_all_orders(store_filter=None, date_filter=None, channel_filter=None):
     return results
 
 def delete_order(order_id):
+    with LOCK:
+        return _delete_order(order_id)
+
+def _delete_order(order_id):
     oid = int(order_id)
     orders = _read_json(ORDERS_FILE)
     products = _read_json(PRODUCTS_FILE)

@@ -44,6 +44,11 @@ A clean, lightweight, and custom inventory management and digital billing web ap
   - Store performance breakdown (Mero Choice vs Mero Wardrobe).
   - Filter orders by store or date.
   - Restores stock if an order is cancelled or deleted.
+- **Safe stock and order data**:
+  - The server refuses an order that asks for more units than are in stock (rows for the same product are added up), so stock never goes negative.
+  - If stock changed while a product's edit page was open (for example an order came in), saving is refused instead of overwriting the new stock.
+  - Saves are atomic (write to a temp file, then rename), so a crash or power cut cannot leave a half-written JSON file.
+  - The first save of each day copies the previous file to `data/backups/` (last 30 days kept). If a data file is ever unreadable the app stops with an error instead of starting empty; copy the latest good snapshot from `data/backups/` back over it.
 
 ---
 
@@ -94,6 +99,8 @@ Tezal's Inventory Management/
 ├── invoice_generator.py    # Cross-platform Pillow bill image generator
 ├── requirements.txt        # Plain requirements (fastapi, uvicorn, jinja2, Pillow)
 ├── test_app.py             # Automated end-to-end tests
+├── test_storage.py         # Stock, order total and safe-save tests
+├── conftest.py             # Runs tests against a temporary data folder
 ├── data/                   # Simple JSON data files (No complex database)
 │   ├── products.json       # All inventory products
 │   └── orders.json         # All customer orders and financial records
