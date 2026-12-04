@@ -1,11 +1,9 @@
 import os
-from starlette.testclient import TestClient
-from main import app
+
 import storage
 
-client = TestClient(app, follow_redirects=False)
 
-def test_full_workflow():
+def test_full_workflow(client, isolated_data):
     print("▶ Running end-to-end tests for Tezal's Inventory & Billing System...")
 
     # 1. Dashboard
@@ -132,7 +130,7 @@ def test_full_workflow():
     # 7. Check Bill Image File on disk
     bill_path = latest_order["bill_image_path"]
     print("✓ Generated bill image path:", bill_path)
-    abs_bill_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), bill_path)
+    abs_bill_path = os.path.join(str(isolated_data), bill_path)
     assert os.path.exists(abs_bill_path), f"Bill file missing on disk: {abs_bill_path}"
     assert os.path.getsize(abs_bill_path) > 10000, "Bill image file is too small"
     print(f"✓ Bill image file exists on disk ({os.path.getsize(abs_bill_path)} bytes) in date-partitioned folder")
@@ -183,13 +181,4 @@ def test_full_workflow():
     assert "Pooja Gurung" not in res_instagram.text
     print("✓ Orders channel filtering works correctly")
 
-    # Keep the local JSON fixtures clean for the next run.
-    storage.delete_order(latest_order["id"])
-    test_product = storage.get_product_by_code("R-003")
-    if test_product:
-        storage.delete_product(test_product["id"])
-
     print("\n🎉 ALL TESTS PASSED SUCCESSFULLY! The system is 100% functional.")
-
-if __name__ == "__main__":
-    test_full_workflow()
