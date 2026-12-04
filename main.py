@@ -6,6 +6,7 @@ from datetime import datetime
 from fastapi import FastAPI, Request, Form, HTTPException, status
 from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.templating import Jinja2Templates
 
 import storage
@@ -25,6 +26,33 @@ PAYMENT_METHODS = (
     "Bank Transfer (Paid)",
     "Paid Online",
 )
+
+# The app has no login, so it must only be reachable from this computer.
+# Rejecting unknown Host headers blocks DNS-rebinding attacks, where a website
+# tricks the browser into reading http://127.0.0.1:8000 (customer data).
+# Extra hosts can be allowed with TEZAL_ALLOWED_HOSTS="host1,host2".
+ALLOWED_HOSTS = ["127.0.0.1", "localhost"] + [
+    h.strip() for h in os.environ.get("TEZAL_ALLOWED_HOSTS", "").split(",") if h.strip()
+]
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+
+
+@app.middleware("http")
+async def reject_cross_site_posts(request: Request, call_next):
+    """Block cross-site form posts (CSRF).
+
+    Without this, any web page open in the same browser could submit a hidden
+    form to http://127.0.0.1:8000/orders/delete/1 and delete orders or stock.
+    Browsers always send Origin (or at least Referer) on such posts.
+    """
+    if request.method == "POST":
+        source = request.headers.get("origin") or request.headers.get("referer")
+        if source:
+            source_host = urllib.parse.urlsplit(source).netloc
+            if source_host != request.headers.get("host", ""):
+                return PlainTextResponse("Cross-site request blocked.", status_code=403)
+    return await call_next(request)
+
 
 @app.exception_handler(storage.StorageError)
 async def storage_error_handler(request: Request, exc: storage.StorageError):
@@ -371,8 +399,11 @@ async def serve_bill_image(year: str, month: str, day: str, filename: str, downl
     Serves the partitioned bill image from bill/YYYY/MM/DD/filename.
     If ?download=1 is provided, triggers a file download header.
     """
+    if not (year.isdigit() and month.isdigit() and day.isdigit()
+            and re.fullmatch(r"INV-\d{8}-\d{3,}\.png", filename)):
+        raise HTTPException(status_code=404, detail="Bill image not found on server")
     filepath = os.path.join(BILL_DIR, year, month, day, filename)
-    if not os.path.exists(filepath):
+    if not os.path.isfile(filepath):
         raise HTTPException(status_code=404, detail="Bill image not found on server")
     
     headers = {}
